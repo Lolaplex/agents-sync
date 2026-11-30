@@ -21,6 +21,11 @@ Envelope shape (one store tx on the wire):
 
 Dedupe identity is (actor, seq): a tx re-broadcast through any number of
 hubs keeps its true origin, so echo and re-delivery collapse.
+
+Typed first-party trace events use envelope v2 (`op="events"`). The
+transport still dedupes on (actor, seq); event identity is `event_id`,
+falling back to `natural_key`. Receivers fail closed on non-first-party
+lineage and non-syncable `sync_scope`.
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ except ImportError:  # POSIX
 log = logging.getLogger(__name__)
 
 ENVELOPE_VERSION = 1
+EVENTS_ENVELOPE_VERSION = 2
 PEERS_FILE = "sync_peers.json"
 
 
@@ -64,6 +70,16 @@ class IngestFn(Protocol):
         op: str = "assert",
         note: str | None = None,
     ) -> Any: ...
+
+
+class EventIngestFn(Protocol):
+    """Trace-side ingest callback for one replicated first-party event.
+
+    Return falsy to refuse the row; the receiver counts it and does not
+    remember its dedupe key.
+    """
+
+    def __call__(self, event: Dict[str, Any]) -> Any: ...
 
 
 def pack_ops(ops: List[Dict[str, Any]], node_id: str) -> List[Dict[str, Any]]:
@@ -90,6 +106,141 @@ def pack_ops(ops: List[Dict[str, Any]], node_id: str) -> List[Dict[str, Any]]:
 
 def dedupe_key(env: Dict[str, Any]) -> str:
     return f"{env['actor']}:{env['seq']}"
+
+
+def pack_events(
+    events: List[Dict[str, Any]],
+    node_id: str,
+    *,
+    seq: int,
+    hlc: str = "",
+    note: str | None = None,
+) -> Dict[str, Any]:
+    """Pack typed first-party trace events into one opdist v2 envelope.
+
+    The caller owns the monotonic `seq` for this (node, stream). Event
+    identity/dedupe is `event_id`, falling back to `natural_key`; the
+    envelope `(actor, seq)` remains the transport redelivery key.
+    """
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        raise ValueError("event envelope seq must be a non-negative int")
+    rows: List[Dict[str, Any]] = []
+    for event in events or []:
+        if not isinstance(event, dict):
+            raise ValueError("trace events must be JSON objects")
+        rows.append(dict(event))
+    return {
+        "v": EVENTS_ENVELOPE_VERSION,
+        "actor": node_id,
+        "seq": seq,
+        "hlc": hlc,
+        "op": "events",
+        "note": note,
+        "events": rows,
+    }
+
+
+def event_dedupe_key(event: Dict[str, Any]) -> str:
+    event_id = str((event or {}).get("event_id") or "").strip()
+    if event_id:
+        return f"event:{event_id}"
+    natural_key = str((event or {}).get("natural_key") or "").strip()
+    if natural_key:
+        return f"natural:{natural_key}"
+    return ""
+
+
+def receive_events(
+    envelopes: List[Dict[str, Any]],
+    ingest_event: EventIngestFn,
+    seen: BoundedSeen | None = None,
+) -> Dict[str, int]:
+    """Receive typed first-party trace event envelopes.
+
+    Fail closed: only `origin_class="first_party"` rows with an explicit
+    syncable `sync_scope` (`workspace` or `room`) are accepted. Replication
+    marks `transport="replicated"` and never changes epistemic lineage.
+    """
+    stats = {
+        "applied": 0,
+        "dupes": 0,
+        "refused": 0,
+        "envelopes": 0,
+        "events": 0,
+    }
+    for env in envelopes or []:
+        if not isinstance(env, dict) or env.get("v") != EVENTS_ENVELOPE_VERSION:
+            stats["refused"] += 1
+            log.warning("opdist: refused non-v%d event envelope", EVENTS_ENVELOPE_VERSION)
+            continue
+        actor = env.get("actor")
+        seq = env.get("seq")
+        hlc = env.get("hlc")
+        op = env.get("op", "events")
+        note = env.get("note")
+        events = env.get("events")
+        if (
+            not isinstance(actor, str) or not actor
+            or not isinstance(seq, int) or isinstance(seq, bool)
+            or not isinstance(hlc, str)
+            or op != "events"
+            or (note is not None and not isinstance(note, str))
+            or not isinstance(events, list)
+        ):
+            stats["refused"] += 1
+            log.warning("opdist: refused malformed event envelope")
+            continue
+        env_key = dedupe_key(env)
+        if seen is not None and env_key in seen:
+            stats["dupes"] += len(events)
+            continue
+        refused_here = 0
+        applied_here = 0
+        for raw in events:
+            if not isinstance(raw, dict):
+                refused_here += 1
+                continue
+            session = raw.get("session")
+            event_type = raw.get("type")
+            ts = raw.get("ts")
+            sync_scope = raw.get("sync_scope")
+            origin_class = raw.get("origin_class")
+            metadata = raw.get("metadata")
+            if (
+                not isinstance(session, str) or not session.strip()
+                or not isinstance(event_type, str) or not event_type.strip()
+                or not isinstance(ts, str) or not ts.strip()
+                or sync_scope not in ("workspace", "room")
+                or origin_class != "first_party"
+                or (metadata is not None and not isinstance(metadata, dict))
+            ):
+                refused_here += 1
+                continue
+            key = event_dedupe_key(raw)
+            if not key:
+                refused_here += 1
+                continue
+            if seen is not None and key in seen:
+                stats["dupes"] += 1
+                continue
+            row = dict(raw)
+            row["transport"] = "replicated"
+            row["origin_class"] = "first_party"
+            if ingest_event(row) is False:
+                refused_here += 1
+                continue
+            applied_here += 1
+            stats["events"] += 1
+            if seen is not None:
+                seen.add(key)
+        stats["envelopes"] += 1
+        stats["applied"] += applied_here
+        stats["refused"] += refused_here
+        # Only a fully accepted envelope is transport-deduped. A partial
+        # refusal redelivers; already applied event keys dedupe locally.
+        if seen is not None and refused_here == 0:
+            seen.add(env_key)
+    return stats
 
 
 class BoundedSeen:

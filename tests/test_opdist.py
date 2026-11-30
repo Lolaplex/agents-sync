@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 from agents_sync.opdist import (
-    BoundedSeen, PeerBook, dedupe_key, deliver, pack_ops, receive)
+    BoundedSeen, PeerBook, dedupe_key, deliver, event_dedupe_key,
+    pack_events, pack_ops, receive, receive_events)
 
 
 def make_ops(n, start=1, actor=None):
@@ -531,6 +532,108 @@ class TestReceive(unittest.TestCase):
         # a real delivery still marks seen -> next receive dedupes
         receive(envs, FakeIngest(), seen=seen)
         self.assertIn(key, seen)
+
+
+class TestEventEnvelopes(unittest.TestCase):
+    @staticmethod
+    def event(event_id="evt_1", natural_key="", **overrides):
+        row = {
+            "ts": "2026-01-01T00:00:00Z",
+            "session": "ses_room",
+            "type": "chat_reaction",
+            "origin_class": "first_party",
+            "transport": "local",
+            "sync_scope": "room",
+            "event_id": event_id,
+            "metadata": {"action": "add"},
+        }
+        if natural_key:
+            row["natural_key"] = natural_key
+        row.update(overrides)
+        return row
+
+    def test_pack_events_uses_v2_events_op(self):
+        env = pack_events([self.event()], "nodeA", seq=7, hlc="h")
+        self.assertEqual(env["v"], 2)
+        self.assertEqual(env["op"], "events")
+        self.assertEqual(env["actor"], "nodeA")
+        self.assertEqual(env["seq"], 7)
+        self.assertEqual(env["events"][0]["event_id"], "evt_1")
+        with self.assertRaises(ValueError):
+            pack_events([self.event()], "nodeA", seq=True)
+
+    def test_event_dedupe_prefers_event_id_then_natural_key(self):
+        self.assertEqual(event_dedupe_key(self.event()), "event:evt_1")
+        self.assertEqual(
+            event_dedupe_key(self.event(event_id="", natural_key="chatreact:x")),
+            "natural:chatreact:x",
+        )
+        self.assertEqual(event_dedupe_key(self.event(event_id="", natural_key="")), "")
+
+    def test_receive_events_marks_replicated_and_preserves_first_party(self):
+        calls = []
+        env = pack_events([self.event()], "nodeA", seq=1)
+        stats = receive_events([env], calls.append)
+        self.assertEqual(stats["applied"], 1)
+        self.assertEqual(stats["events"], 1)
+        self.assertEqual(calls[0]["transport"], "replicated")
+        self.assertEqual(calls[0]["origin_class"], "first_party")
+
+    def test_receive_events_dedupes_by_event_id_and_natural_key(self):
+        seen = BoundedSeen()
+        env = pack_events([self.event()], "nodeA", seq=1)
+        calls = []
+        receive_events([env], calls.append, seen=seen)
+        receive_events([env], calls.append, seen=seen)
+        self.assertEqual(len(calls), 1)
+        natural = pack_events(
+            [self.event(event_id="", natural_key="chatreact:x")], "nodeA", seq=2)
+        receive_events([natural], calls.append, seen=seen)
+        receive_events([natural], calls.append, seen=seen)
+        self.assertEqual(len(calls), 2)
+
+    def test_receive_events_fails_closed_on_scope_and_lineage(self):
+        calls = []
+        bad = [
+            self.event(event_id="evt_none", sync_scope="none"),
+            self.event(event_id="evt_missing", sync_scope=None),
+            self.event(event_id="evt_foreign", origin_class="foreign_ingest"),
+            self.event(event_id="evt_derived", origin_class="derived"),
+            self.event(event_id="", natural_key=""),
+        ]
+        env = pack_events(bad, "nodeA", seq=1)
+        stats = receive_events([env], calls.append)
+        self.assertEqual(calls, [])
+        self.assertEqual(stats["refused"], len(bad))
+        self.assertEqual(stats["applied"], 0)
+
+    def test_receive_events_partial_refusal_redelivers(self):
+        seen = BoundedSeen()
+        env = pack_events([self.event(), self.event(event_id="evt_bad", sync_scope="none")], "nodeA", seq=1)
+        calls = []
+        stats = receive_events([env], calls.append, seen=seen)
+        self.assertEqual(stats["applied"], 1)
+        self.assertEqual(stats["refused"], 1)
+        self.assertEqual(len(calls), 1)
+        receive_events([env], calls.append, seen=seen)
+        # The envelope is not transport-seen, but the already-applied event
+        # still dedupes; a later eviction/replay can retry the refused row.
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(dedupe_key(env), seen)
+
+    def test_receive_events_skips_malformed_envelopes(self):
+        calls = []
+        good = pack_events([self.event(event_id="evt_ok")], "nodeA", seq=1)
+        bad = [
+            {"v": 2, "actor": "nodeA", "seq": 2, "op": "assert", "events": []},
+            {"v": 1, "actor": "nodeA", "seq": 3, "op": "events", "events": []},
+            {"v": 2, "actor": "", "seq": 4, "op": "events", "events": []},
+            {"v": 2, "actor": "nodeA", "seq": True, "op": "events", "events": []},
+            {"v": 2, "actor": "nodeA", "seq": 5, "op": "events", "events": {}},
+        ]
+        stats = receive_events([good] + bad, calls.append)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(stats["refused"], len(bad))
 
 
 class TestDeliverExcludeOrigin(unittest.TestCase):
