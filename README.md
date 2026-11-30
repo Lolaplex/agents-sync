@@ -28,7 +28,7 @@
 | **Memory** | `<ws>/memory/` | 3-way markdown merge with bullet-level tombstone tracking (`.tombstones.json`). |
 | **Skills** | `<ws>/skills/` | Mirror active agent workflows and skills across all workstations. |
 | **Rules** | `<ws>/rules/` | Sync global agent rule definitions. |
-| **Traces** | `<ws>/traces/` | Append-only chronological event stream merging with timestamp deduplication. |
+| **Traces** | `<ws>/traces/` | Append-only chronological event stream merging with timestamp deduplication. Typed first-party events also move as opdist v2 `op="events"` envelopes; `sync_scope="none"`, foreign ingests, and derived projections never cross the wire. |
 
 ### Security & Key Isolation
 > [!IMPORTANT]
