@@ -40,15 +40,15 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Protocol, Tuple
 
-from agents_oplog_spec.envelope import (
+from agents_wire.envelope import (
     ENVELOPE_VERSION,
     EVENTS_ENVELOPE_VERSION,
     validate_v1_envelope,
     validate_v2_envelope,
 )
-from agents_oplog_spec.errors import EnvelopeError
-from agents_oplog_spec.origin import is_local_origin, should_suppress_echo  # noqa: F401
-from agents_oplog_spec.signing import attach_auth
+from agents_wire.errors import EnvelopeError
+from agents_wire.origin import is_local_origin, should_suppress_echo  # noqa: F401
+from agents_wire.signing import attach_auth
 
 try:  # POSIX advisory locks
     import fcntl
@@ -190,7 +190,7 @@ def receive_events(
 ) -> Dict[str, int]:
     """Receive typed first-party trace event envelopes.
 
-    Frames are validated strictly against the canonical agents-oplog-spec
+    Frames are validated strictly against the canonical agents-wire
     v2 contract; malformed frames refuse individually without aborting the
     batch. ``verify_envelope(validated, scope)`` is the same
     signature/authorization gate as `receive`.
@@ -683,7 +683,7 @@ def receive(
     """Hand received envelopes to the store ingest callback.
 
     Every frame is validated strictly against the canonical
-    agents-oplog-spec v1 contract. Malformed or foreign-version envelopes
+    agents-wire v1 contract. Malformed or foreign-version envelopes
     are counted and skipped one by one: a single bad frame must never
     abort the batch and poison-block the ack for the valid envelopes
     behind it.
