@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- D3 op-frame signing (adopting `agents-oplog-spec`, new dependency `agents-oplog-spec>=0.1.0,<1`): `pack_ops`/`deliver` accept `sign_envelope`/`scope` — unsigned local ops are signed via the callback, while ops already carrying `origin_signer`/`origin_sig` keep the original author's `auth` verbatim (a re-broadcasting hub NEVER re-signs a remote author's op). `receive`/`receive_events` accept `verify_envelope`/`scope`: a false answer or raised exception refuses the frame without calling ingest and without marking it seen, so redelivery after key-trust changes still heals. Signed frames forward `origin_signer`/`origin_sig` to ingest when the callback accepts them (legacy 6-arg stubs keep working untouched).
+
+### Changed
+- `receive`/`receive_events` validate every frame strictly against the canonical `agents-oplog-spec` v1/v2 contract instead of hand-rolled field checks: unknown keys, bool-coerced `added`, malformed `auth` and non-canonical HLC shapes are refused per frame. Event rows keep their independent per-row refusal semantics — one malformed row never blackholes valid siblings in the same envelope; only a broken envelope shape refuses wholesale.
+
+
+### Added
 - `personas`, `schedules`, `config` sync domains; SQLite sidecar exclusions (`.db`/`.sqlite`/`.sqlite3`/`-wal`/`-shm`) so live stores never sync half-written state (#5).
 
 ### Changed

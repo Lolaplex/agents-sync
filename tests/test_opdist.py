@@ -424,7 +424,7 @@ class TestReceive(unittest.TestCase):
 
     def test_receive_passes_op_and_note(self):
         """scrub tombstones need op='scrub' + note=<entity> on the wire."""
-        envs = [{"v": 1, "actor": "hub", "seq": 7, "hlc": "x",
+        envs = [{"v": 1, "actor": "hub", "seq": 7, "hlc": "",
                  "op": "scrub", "note": "e99", "datoms": []}]
 
         class Recorder:
@@ -490,7 +490,9 @@ class TestReceive(unittest.TestCase):
     def test_receive_refuses_non_string_op_note(self):
         """op/note ride into the store callback, so a non-str value is as
         dangerous as a non-str datom field: refuse only that envelope.
-        Missing op and note=None remain valid legacy wire shapes."""
+        note=None remains a valid legacy wire shape; a missing op key is
+        malformed under the canonical spec contract (pack_ops has always
+        emitted the key, so it never legitimately appears on the wire)."""
         ingest = FakeIngest()
         good = pack_ops(make_ops(1, start=1), "nodeA")
 
@@ -503,17 +505,18 @@ class TestReceive(unittest.TestCase):
         del missing_op["op"]
         none_note = mutated(3, note=None)
         bad = [
+            missing_op,
             mutated(4, op=123),
             mutated(5, op=False),
             mutated(6, op={"kind": "assert"}),
             mutated(7, note=123),
             mutated(8, note=[]),
         ]
-        stats = receive(good + [missing_op, none_note] + bad, ingest)
-        self.assertEqual(len(ingest.calls), 3)
-        self.assertEqual(stats["applied"], 3)
+        stats = receive(good + [none_note] + bad, ingest)
+        self.assertEqual(len(ingest.calls), 2)
+        self.assertEqual(stats["applied"], 2)
         self.assertEqual(stats["refused"], len(bad))
-        self.assertEqual(stats["envelopes"], 3)
+        self.assertEqual(stats["envelopes"], 2)
 
     def test_receive_fully_refused_op_not_marked_seen(self):
         """applied==0 & dupes==0 & refused>0 -> skip the seen mark: a
