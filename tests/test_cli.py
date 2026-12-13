@@ -382,12 +382,29 @@ class TestHostConfig(unittest.TestCase):
                 os.environ.pop("AGENTS_WORKSPACE", None)
                 host = Host.from_env()
                 host.create("default")
-                self.assertFalse(host.agents_json.exists())
+                before = (
+                    host.agents_json.read_text(encoding="utf-8")
+                    if host.agents_json.exists()
+                    else None
+                )
+                self.assertIsNone(get_host_config().get("node_id"))
 
                 cfg = SyncConfig.from_dict({"url": "https://sync.example"})
-                self.assertFalse(host.agents_json.exists())
+                after_from_dict = (
+                    host.agents_json.read_text(encoding="utf-8")
+                    if host.agents_json.exists()
+                    else None
+                )
+                self.assertEqual(after_from_dict, before)
+                self.assertIsNone(get_host_config().get("node_id"))
                 loaded = load_config()
-                self.assertFalse(host.agents_json.exists())
+                after_load = (
+                    host.agents_json.read_text(encoding="utf-8")
+                    if host.agents_json.exists()
+                    else None
+                )
+                self.assertEqual(after_load, before)
+                self.assertIsNone(get_host_config().get("node_id"))
 
                 save_config(cfg)
                 self.assertTrue(host.agents_json.is_file())

@@ -40,6 +40,16 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Protocol, Tuple
 
+from agents_wire.envelope import (
+    ENVELOPE_VERSION,
+    EVENTS_ENVELOPE_VERSION,
+    validate_v1_envelope,
+    validate_v2_envelope,
+)
+from agents_wire.errors import EnvelopeError
+from agents_wire.origin import is_local_origin, should_suppress_echo  # noqa: F401
+from agents_wire.signing import attach_auth
+
 try:  # POSIX advisory locks
     import fcntl
 except ImportError:  # Windows
@@ -51,8 +61,6 @@ except ImportError:  # POSIX
 
 log = logging.getLogger(__name__)
 
-ENVELOPE_VERSION = 1
-EVENTS_ENVELOPE_VERSION = 2
 PEERS_FILE = "sync_peers.json"
 
 
@@ -82,16 +90,29 @@ class EventIngestFn(Protocol):
     def __call__(self, event: Dict[str, Any]) -> Any: ...
 
 
-def pack_ops(ops: List[Dict[str, Any]], node_id: str) -> List[Dict[str, Any]]:
+def pack_ops(
+    ops: List[Dict[str, Any]],
+    node_id: str,
+    *,
+    sign_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
+    scope: str = "",
+) -> List[Dict[str, Any]]:
     """Store ops_since rows -> wire envelopes.
 
     Locally-minted ops carry origin_actor=None; the sender stamps its own
     node_id so receivers dedupe on (sender, tx). Re-broadcast ops keep
     their true origin identity.
+
+    Signing (oplog-sig-ed25519/1): an op that already carries non-empty
+    ``origin_signer``/``origin_sig`` keeps its original author's ``auth``
+    verbatim — a hub re-broadcast must NEVER re-sign a remote author's op.
+    Otherwise, when ``sign_envelope`` is given it is consulted as
+    ``sign_envelope(env, scope)``; a dict answer carrying ``signer``/``sig``
+    is attached as the envelope's ``auth``.
     """
     out: List[Dict[str, Any]] = []
     for op in ops:
-        out.append({
+        env = {
             "v": ENVELOPE_VERSION,
             "actor": op.get("origin_actor") or node_id,
             "seq": (int(op["origin_seq"]) if op.get("origin_seq") is not None
@@ -100,7 +121,16 @@ def pack_ops(ops: List[Dict[str, Any]], node_id: str) -> List[Dict[str, Any]]:
             "op": op.get("op") or "assert",
             "note": op.get("note"),
             "datoms": [dict(d) for d in op.get("datoms", [])],
-        })
+        }
+        origin_signer = op.get("origin_signer")
+        origin_sig = op.get("origin_sig")
+        if origin_signer and origin_sig:
+            env = attach_auth(env, signer=origin_signer, sig=origin_sig)
+        elif sign_envelope is not None:
+            auth = sign_envelope(env, scope)
+            if isinstance(auth, dict) and auth.get("signer") and auth.get("sig"):
+                env = attach_auth(env, signer=auth["signer"], sig=auth["sig"])
+        out.append(env)
     return out
 
 
@@ -154,8 +184,16 @@ def receive_events(
     envelopes: List[Dict[str, Any]],
     ingest_event: EventIngestFn,
     seen: BoundedSeen | None = None,
+    *,
+    verify_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
+    scope: str = "",
 ) -> Dict[str, int]:
     """Receive typed first-party trace event envelopes.
+
+    Frames are validated strictly against the canonical agents-wire
+    v2 contract; malformed frames refuse individually without aborting the
+    batch. ``verify_envelope(validated, scope)`` is the same
+    signature/authorization gate as `receive`.
 
     Fail closed: only `origin_class="first_party"` rows with an explicit
     syncable `sync_scope` (`workspace` or `room`) are accepted. Replication
@@ -169,28 +207,52 @@ def receive_events(
         "events": 0,
     }
     for env in envelopes or []:
-        if not isinstance(env, dict) or env.get("v") != EVENTS_ENVELOPE_VERSION:
-            stats["refused"] += 1
-            log.warning("opdist: refused non-v%d event envelope", EVENTS_ENVELOPE_VERSION)
-            continue
-        actor = env.get("actor")
-        seq = env.get("seq")
-        hlc = env.get("hlc")
-        op = env.get("op", "events")
-        note = env.get("note")
-        events = env.get("events")
-        if (
-            not isinstance(actor, str) or not actor
-            or not isinstance(seq, int) or isinstance(seq, bool)
-            or not isinstance(hlc, str)
-            or op != "events"
-            or (note is not None and not isinstance(note, str))
-            or not isinstance(events, list)
-        ):
-            stats["refused"] += 1
-            log.warning("opdist: refused malformed event envelope")
-            continue
-        env_key = dedupe_key(env)
+        # Event rows carry independent dedupe identities and lineage, so a
+        # single malformed row must not blackhole its valid siblings:
+        # envelope SHAPE is validated strictly (keys/actor/seq/hlc/op/note),
+        # rows are then validated one by one under the exact validate_event
+        # rules — a bad row refuses individually, never the whole frame.
+        # Only a frame whose shape itself is broken refuses wholesale.
+        try:
+            validated = validate_v2_envelope(env)
+        except EnvelopeError as exc:
+            if not isinstance(env, dict):
+                stats["refused"] += 1
+                log.warning("opdist: refused invalid event envelope: %s", exc)
+                continue
+            try:
+                shape = validate_v2_envelope({**env, "events": []})
+            except EnvelopeError:
+                stats["refused"] += 1
+                log.warning("opdist: refused invalid event envelope: %s", exc)
+                continue
+            validated = {
+                "v": EVENTS_ENVELOPE_VERSION,
+                "actor": env["actor"],
+                "seq": env["seq"],
+                "hlc": env["hlc"],
+                "op": "events",
+                "note": env["note"],
+                "events": list(env.get("events") or []),
+            }
+            if "auth" in shape:
+                # a signed envelope with one bad sibling row must still
+                # present its auth to verify_envelope — shape validation
+                # already strict-validated the auth object itself
+                validated["auth"] = shape["auth"]
+        if verify_envelope is not None:
+            try:
+                allowed = verify_envelope(validated, scope)
+            except Exception as exc:
+                stats["refused"] += 1
+                log.warning("opdist: event envelope verification error: %s", exc)
+                continue
+            if not allowed:
+                stats["refused"] += 1
+                log.warning("opdist: refused event envelope failing verification")
+                continue
+        events = validated["events"]
+        env_key = dedupe_key(validated)
         if seen is not None and env_key in seen:
             stats["dupes"] += len(events)
             continue
@@ -497,6 +559,8 @@ def deliver(
     local_origins: Iterable[str] = (),
     exclude_origin_prefixes: Iterable[str] = (),
     ws: str = "",
+    sign_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
+    scope: str = "",
 ) -> int:
     """Pull the local tail since the peer's ACKED cursor and send a batch.
 
@@ -577,74 +641,103 @@ def deliver(
             book.ack(peer, max_scanned)
         return book.acked(peer)
     batch_cursor = max(o["tx"] for o in sendable)
+    eff_scope = scope or (f"ws:{ws}" if ws else "")
     send({
         "v": ENVELOPE_VERSION,
         "ws": ws,
         "batch_cursor": batch_cursor,
-        "envelopes": pack_ops(sendable, node_id),
+        "envelopes": pack_ops(sendable, node_id,
+                              sign_envelope=sign_envelope, scope=eff_scope),
     })
     return batch_cursor
+
+
+def _accepts_kwargs(fn: Callable, names: Iterable[str]) -> Dict[str, bool]:
+    """Which of `names` the callable accepts as keyword arguments.
+
+    Legacy 6-arg ingest test stubs must keep working: signer forwarding is
+    dropped silently for them, never a TypeError mid-batch."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {name: True for name in names}
+    accepts_all = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                      for p in params.values())
+    out = {}
+    for name in names:
+        param = params.get(name)
+        out[name] = accepts_all or (
+            param is not None
+            and param.kind is not inspect.Parameter.POSITIONAL_ONLY)
+    return out
 
 
 def receive(
     envelopes: List[Dict[str, Any]],
     ingest: IngestFn,
     seen: BoundedSeen | None = None,
+    *,
+    verify_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
+    scope: str = "",
 ) -> Dict[str, int]:
     """Hand received envelopes to the store ingest callback.
+
+    Every frame is validated strictly against the canonical
+    agents-wire v1 contract. Malformed or foreign-version envelopes
+    are counted and skipped one by one: a single bad frame must never
+    abort the batch and poison-block the ack for the valid envelopes
+    behind it.
+
+    ``verify_envelope(validated, scope)`` is the signature/authorization
+    gate: a false answer or a raised exception refuses the frame WITHOUT
+    calling ingest and WITHOUT marking it seen — redelivery after key
+    trust changes must still be able to heal.
+
+    A signed frame's original-author ``auth`` is forwarded to ingest as
+    ``origin_signer``/``origin_sig`` (when the ingest callable accepts
+    those kwargs), so the store persists re-broadcast provenance intact.
 
     `seen` is an optional local dedupe set for callers that cannot rely
     on the store's origin index (e.g. dry-run validation); the store
     remains the authoritative deduper.
     """
     stats = {"applied": 0, "dupes": 0, "refused": 0, "envelopes": 0}
+    signer_kw = _accepts_kwargs(ingest, ("origin_signer", "origin_sig"))
     for env in envelopes:
-        # Malformed or foreign-version envelopes are counted and skipped
-        # one by one: a single bad frame must never abort the batch and
-        # poison-block the ack for the valid envelopes behind it.
-        if not isinstance(env, dict) or env.get("v") != ENVELOPE_VERSION:
-            stats["refused"] += 1
-            log.warning("opdist: refused non-v%d envelope", ENVELOPE_VERSION)
-            continue
-        # Field validation happens BEFORE ingest: a non-str actor/datom
-        # field or a bool seq would crash the store mid-batch (e.g.
-        # a.lower() -> AttributeError) and take every valid envelope
-        # behind it down with it.
-        actor = env.get("actor")
-        seq = env.get("seq")
-        hlc = env.get("hlc")
-        op = env.get("op", "assert")
-        if op in (None, ""):
-            op = "assert"
-        note = env.get("note")
-        if not isinstance(actor, str) or not actor \
-                or not isinstance(seq, int) or isinstance(seq, bool) \
-                or not isinstance(hlc, str) \
-                or not isinstance(op, str) \
-                or (note is not None and not isinstance(note, str)):
-            stats["refused"] += 1
-            log.warning("opdist: refused malformed envelope")
-            continue
         try:
-            key = dedupe_key(env)
-            datoms = []
-            for d in env.get("datoms", []):
-                if not isinstance(d, dict) or not all(
-                        isinstance(d.get(k), str) for k in ("e", "a", "v")):
-                    raise ValueError("datom fields e/a/v must be str")
-                datoms.append(
-                    (d["e"], d["a"], d["v"], bool(d["added"])))
-        except (KeyError, TypeError, ValueError):
+            validated = validate_v1_envelope(env)
+        except EnvelopeError as exc:
             stats["refused"] += 1
-            log.warning("opdist: refused malformed envelope")
+            log.warning("opdist: refused invalid envelope: %s", exc)
             continue
+        if verify_envelope is not None:
+            try:
+                allowed = verify_envelope(validated, scope)
+            except Exception as exc:
+                stats["refused"] += 1
+                log.warning("opdist: envelope verification error: %s", exc)
+                continue
+            if not allowed:
+                stats["refused"] += 1
+                log.warning("opdist: refused envelope failing verification")
+                continue
+        key = dedupe_key(validated)
+        datoms = [(d["e"], d["a"], d["v"], d["added"])
+                  for d in validated["datoms"]]
         if seen is not None and key in seen:
             stats["dupes"] += len(datoms)
             continue
         stats["envelopes"] += 1
+        kwargs: Dict[str, Any] = {"op": validated["op"], "note": validated["note"]}
+        auth = validated.get("auth")
+        if auth is not None:
+            if signer_kw["origin_signer"]:
+                kwargs["origin_signer"] = auth["signer"]
+            if signer_kw["origin_sig"]:
+                kwargs["origin_sig"] = auth["sig"]
         res = ingest(
-            actor, seq, hlc, datoms,
-            op=op, note=note,
+            validated["actor"], validated["seq"], validated["hlc"], datoms,
+            **kwargs,
         )
         applied = getattr(res, "applied", 0)
         dupes = getattr(res, "dupes", 0)
@@ -655,7 +748,6 @@ def receive(
         # A fully-refused op is NOT marked seen: recording it would
         # black-hole a redelivery that could succeed after the refusing
         # condition clears (policy change, schema catch-up).
-        if seen is not None \
-                and not (applied == 0 and dupes == 0 and refused > 0):
+        if seen is not None and not (applied == 0 and dupes == 0 and refused > 0):
             seen.add(key)
     return stats
