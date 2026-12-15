@@ -1,7 +1,7 @@
 """Store op-log distribution: envelopes, peer cursors, dedupe, resume.
 
 Ownership boundary: agents-sync delivers, agents-store decides. This
-module is a pure-stdlib carrier — it serializes ops pulled from a
+module is a store-agnostic carrier — it serializes ops pulled from a
 store's ops_since() tail into wire envelopes, tracks per-peer send
 cursors, and hands received envelopes to a caller-supplied ingest
 callback. No agents-store import is required at the wire layer; the
@@ -46,9 +46,22 @@ from agents_wire.envelope import (
     validate_v1_envelope,
     validate_v2_envelope,
 )
-from agents_wire.errors import EnvelopeError
+from agents_wire.errors import EnvelopeError, SnapshotError
 from agents_wire.origin import is_local_origin, should_suppress_echo  # noqa: F401
 from agents_wire.signing import attach_auth
+
+from .e2e import (  # noqa: F401
+    build_keywrap_bundle,
+    extract_plane_key,
+    is_sealed_op_frame,
+    seal_op_frame,
+    unseal_op_frame,
+)
+from .snapshot_sync import (  # noqa: F401
+    apply_snapshot_frame,
+    build_snapshot_frame,
+    validate_snapshot_frame,
+)
 
 try:  # POSIX advisory locks
     import fcntl
@@ -546,6 +559,45 @@ def _prefix_tuple(value: Iterable[str], name: str) -> Tuple[str, ...]:
     return tuple(value)
 
 
+def _call_snapshot_builder(
+    builder: Callable[..., Dict[str, Any]],
+    *,
+    peer: str,
+    cursor: int,
+    floor: int,
+) -> Dict[str, Any]:
+    accepts = _accepts_kwargs(builder, ("peer", "cursor", "floor"))
+    kwargs = {
+        name: value
+        for name, value in (("peer", peer), ("cursor", cursor), ("floor", floor))
+        if accepts[name]
+    }
+    frame = builder(**kwargs) if kwargs else builder()
+    try:
+        return validate_snapshot_frame(frame)
+    except SnapshotError:
+        raise
+    except Exception as exc:
+        raise SnapshotError(f"snapshot builder returned an invalid frame: {exc}") from exc
+
+
+def _floor_gap(exc: BaseException, fallback_cursor: int) -> Tuple[int, int] | None:
+    floor = getattr(exc, "floor", None)
+    if floor is None:
+        return None
+    cursor = getattr(exc, "cursor", None)
+    if cursor is None:
+        cursor = fallback_cursor
+    try:
+        floor_i = int(floor)
+        cursor_i = int(cursor)
+    except (TypeError, ValueError):
+        return None
+    if floor_i > 0 and cursor_i < floor_i:
+        return cursor_i, floor_i
+    return None
+
+
 def deliver(
     ops_since: Callable[..., List[Dict[str, Any]]],
     book: PeerBook,
@@ -561,6 +613,8 @@ def deliver(
     ws: str = "",
     sign_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
     scope: str = "",
+    snapshot_builder: Callable[..., Dict[str, Any]] | None = None,
+    seal_op: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
 ) -> int:
     """Pull the local tail since the peer's ACKED cursor and send a batch.
 
@@ -594,6 +648,18 @@ def deliver(
     out. A scanned range that is 100% filtered-out is ack-skipped
     (book.ack) so it is never rescanned; delivered-but-unacked ops are
     never skipped — they redeliver until the peer acks batch_cursor.
+
+    snapshot_builder is the opt-in compaction-floor escape hatch. When
+    ops_since raises a structured ResyncRequired-style error carrying
+    cursor/floor and floor is nonzero, it is called with peer/cursor/floor
+    (or no arguments for a zero-arg callable), the validated snapshot frame
+    is sent instead of an op batch, and its signed head_ord is returned.
+    The producer cursor is not advanced: only the receiver's successful
+    install may ack that head.
+
+    seal_op is the opt-in E2E lane: it maps each packed plaintext v1 frame
+    to a sealed frame immediately before the batch is sent. Without it the
+    plaintext wire format is unchanged.
     """
     local_origins = _prefix_tuple(local_origins, "local_origins")
     exclude_origin_prefixes = _prefix_tuple(
@@ -607,33 +673,44 @@ def deliver(
     sendable: List[Dict[str, Any]] = []
     scan = since
     max_scanned = since
-    while len(sendable) < limit:
-        batch = ops_since(scan, **kwargs)
-        if not batch:
-            break
-        hi = max(o["tx"] for o in batch)
-        if hi <= scan:
-            break  # no forward progress — bail instead of rescanning
-        max_scanned = max(max_scanned, hi)
-        for o in batch:
-            if len(sendable) >= limit:
+    try:
+        while len(sendable) < limit:
+            batch = ops_since(scan, **kwargs)
+            if not batch:
                 break
-            if o["tx"] <= scan:
-                continue  # defensive: never re-collect a scanned tx
-            actor = o.get("origin_actor")
-            if origin_only and actor not in (None, "") \
-                    and actor != node_id \
-                    and not (isinstance(actor, str) and any(
-                        actor.startswith(p) for p in local_origins)):
-                continue
-            if exclude_origin is not None and actor == exclude_origin:
-                continue
-            if exclude_origin_prefixes and isinstance(actor, str) and \
-                    any(actor.startswith(p)
-                        for p in exclude_origin_prefixes):
-                continue
-            sendable.append(o)
-        scan = hi
+            hi = max(o["tx"] for o in batch)
+            if hi <= scan:
+                break  # no forward progress — bail instead of rescanning
+            max_scanned = max(max_scanned, hi)
+            for o in batch:
+                if len(sendable) >= limit:
+                    break
+                if o["tx"] <= scan:
+                    continue  # defensive: never re-collect a scanned tx
+                actor = o.get("origin_actor")
+                if origin_only and actor not in (None, "") \
+                        and actor != node_id \
+                        and not (isinstance(actor, str) and any(
+                            actor.startswith(p) for p in local_origins)):
+                    continue
+                if exclude_origin is not None and actor == exclude_origin:
+                    continue
+                if exclude_origin_prefixes and isinstance(actor, str) and \
+                        any(actor.startswith(p)
+                            for p in exclude_origin_prefixes):
+                    continue
+                sendable.append(o)
+            scan = hi
+    except Exception as exc:
+        gap = _floor_gap(exc, since)
+        if snapshot_builder is None or gap is None:
+            raise
+        cursor, floor = gap
+        frame = _call_snapshot_builder(
+            snapshot_builder, peer=peer, cursor=cursor, floor=floor)
+        head_ord = int(frame["envelope"]["head_ord"])
+        send(frame)
+        return head_ord
     if not sendable:
         if max_scanned > since:
             # every scanned op was filtered out: skip the dead range
@@ -642,12 +719,15 @@ def deliver(
         return book.acked(peer)
     batch_cursor = max(o["tx"] for o in sendable)
     eff_scope = scope or (f"ws:{ws}" if ws else "")
+    frames = pack_ops(sendable, node_id,
+                      sign_envelope=sign_envelope, scope=eff_scope)
+    if seal_op is not None:
+        frames = [seal_op(frame) for frame in frames]
     send({
         "v": ENVELOPE_VERSION,
         "ws": ws,
         "batch_cursor": batch_cursor,
-        "envelopes": pack_ops(sendable, node_id,
-                              sign_envelope=sign_envelope, scope=eff_scope),
+        "envelopes": frames,
     })
     return batch_cursor
 
@@ -679,6 +759,8 @@ def receive(
     *,
     verify_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
     scope: str = "",
+    unseal_op: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
+    require_e2e: bool = False,
 ) -> Dict[str, int]:
     """Hand received envelopes to the store ingest callback.
 
@@ -700,10 +782,31 @@ def receive(
     `seen` is an optional local dedupe set for callers that cannot rely
     on the store's origin index (e.g. dry-run validation); the store
     remains the authoritative deduper.
+
+    unseal_op is the opt-in E2E lane. Sealed v3 frames are decrypted before
+    strict v1 validation and signature verification, so plaintext verification
+    semantics are unchanged. require_e2e=True refuses plaintext frames loudly
+    as unencrypted_e2e_plane; without it plaintext frames remain fully
+    backwards-compatible.
     """
     stats = {"applied": 0, "dupes": 0, "refused": 0, "envelopes": 0}
     signer_kw = _accepts_kwargs(ingest, ("origin_signer", "origin_sig"))
     for env in envelopes:
+        if is_sealed_op_frame(env):
+            if unseal_op is None:
+                stats["refused"] += 1
+                log.warning("opdist: refused sealed envelope: missing_e2e_key")
+                continue
+            try:
+                env = unseal_op(env)
+            except Exception as exc:
+                stats["refused"] += 1
+                log.warning("opdist: refused sealed envelope: %s", exc)
+                continue
+        elif require_e2e:
+            stats["refused"] += 1
+            log.warning("opdist: unencrypted_e2e_plane: refused plaintext envelope")
+            continue
         try:
             validated = validate_v1_envelope(env)
         except EnvelopeError as exc:
