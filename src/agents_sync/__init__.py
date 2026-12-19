@@ -8,6 +8,6 @@ try:
 except _PackageNotFoundError:  # a source checkout that was never installed
     __version__ = "0.0.0+source"
 
-from . import e2e, opdist, snapshot_sync  # noqa: F401,E402
+from . import e2e, e2e_plane, opdist, oplog_auth, snapshot_sync  # noqa: F401,E402
 
-__all__ = ["e2e", "opdist", "snapshot_sync"]
+__all__ = ["e2e", "e2e_plane", "opdist", "oplog_auth", "snapshot_sync"]
