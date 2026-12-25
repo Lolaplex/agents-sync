@@ -559,13 +559,37 @@ def _prefix_tuple(value: Iterable[str], name: str) -> Tuple[str, ...]:
     return tuple(value)
 
 
+def _op_is_sendable(
+    op: Dict[str, Any],
+    *,
+    node_id: str,
+    origin_only: bool,
+    exclude_origin: str | None,
+    local_origins: Tuple[str, ...],
+    exclude_origin_prefixes: Tuple[str, ...],
+) -> bool:
+    """In-memory echo/origin filter applied to one scanned op."""
+    actor = op.get("origin_actor")
+    if origin_only and actor not in (None, "") \
+            and actor != node_id \
+            and not (isinstance(actor, str) and any(
+                actor.startswith(p) for p in local_origins)):
+        return False
+    if exclude_origin is not None and actor == exclude_origin:
+        return False
+    if exclude_origin_prefixes and isinstance(actor, str) and \
+            any(actor.startswith(p) for p in exclude_origin_prefixes):
+        return False
+    return True
+
+
 def _call_snapshot_builder(
-    builder: Callable[..., Dict[str, Any]],
+    builder: Callable[..., Dict[str, Any] | None],
     *,
     peer: str,
     cursor: int,
     floor: int,
-) -> Dict[str, Any]:
+) -> Dict[str, Any] | None:
     accepts = _accepts_kwargs(builder, ("peer", "cursor", "floor"))
     kwargs = {
         name: value
@@ -573,12 +597,37 @@ def _call_snapshot_builder(
         if accepts[name]
     }
     frame = builder(**kwargs) if kwargs else builder()
+    if frame is None:
+        return None
     try:
         return validate_snapshot_frame(frame)
     except SnapshotError:
         raise
     except Exception as exc:
         raise SnapshotError(f"snapshot builder returned an invalid frame: {exc}") from exc
+
+
+def _cold_snapshot_frame(
+    builder: Callable[..., Dict[str, Any] | None],
+    *,
+    peer: str,
+) -> Dict[str, Any] | None:
+    """Build a cold-start snapshot, degrading only known unsupported-store
+    failures back to ordinary op replay."""
+    try:
+        frame = _call_snapshot_builder(
+            builder, peer=peer, cursor=0, floor=0)
+    except (NotImplementedError, TypeError) as exc:
+        log.warning(
+            "opdist: cold snapshot builder unavailable for %s; "
+            "falling back to op replay: %s", peer, exc)
+        return None
+    if frame is None:
+        log.warning(
+            "opdist: cold snapshot builder returned no snapshot for %s; "
+            "falling back to op replay", peer)
+        return None
+    return frame
 
 
 def _floor_gap(exc: BaseException, fallback_cursor: int) -> Tuple[int, int] | None:
@@ -613,7 +662,8 @@ def deliver(
     ws: str = "",
     sign_envelope: Callable[[Dict[str, Any], str], Any] | None = None,
     scope: str = "",
-    snapshot_builder: Callable[..., Dict[str, Any]] | None = None,
+    snapshot_builder: Callable[..., Dict[str, Any] | None] | None = None,
+    cold_snapshot_threshold: int | None = None,
     seal_op: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
 ) -> int:
     """Pull the local tail since the peer's ACKED cursor and send a batch.
@@ -657,6 +707,17 @@ def deliver(
     The producer cursor is not advanced: only the receiver's successful
     install may ack that head.
 
+    cold_snapshot_threshold is the opt-in cold-start fast path. It is armed
+    only when the peer's durable cursor is exactly zero: after scanning
+    min(limit, threshold) ops (or the first op for threshold zero), enough
+    sendable history sends a validated snapshot frame instead of an op batch.
+    The cursor contract is identical to floor recovery — no producer-side
+    advance, only the receiver's post-install ack moves the peer cursor. A
+    builder that returns None or raises NotImplementedError/TypeError is a
+    supported-store miss, not a hard failure: delivery falls back to the
+    already-scanned normal op replay. Any other invalid snapshot remains
+    fail-closed.
+
     seal_op is the opt-in E2E lane: it maps each packed plaintext v1 frame
     to a sealed frame immediately before the batch is sent. Without it the
     plaintext wire format is unchanged.
@@ -664,6 +725,12 @@ def deliver(
     local_origins = _prefix_tuple(local_origins, "local_origins")
     exclude_origin_prefixes = _prefix_tuple(
         exclude_origin_prefixes, "exclude_origin_prefixes")
+    if cold_snapshot_threshold is not None:
+        if isinstance(cold_snapshot_threshold, bool) or \
+                not isinstance(cold_snapshot_threshold, int):
+            raise TypeError("cold_snapshot_threshold must be an int or None")
+        if cold_snapshot_threshold < 0:
+            raise ValueError("cold_snapshot_threshold must be >= 0")
     since = book.acked(peer)
     kwargs = _since_kwargs(
         ops_since, origin_only, exclude_origin,
@@ -673,6 +740,15 @@ def deliver(
     sendable: List[Dict[str, Any]] = []
     scan = since
     max_scanned = since
+    cold_probe = (cold_snapshot_threshold is not None
+                  and since == 0
+                  and snapshot_builder is not None)
+    cold_probe_budget = 0
+    if cold_probe:
+        cold_probe_budget = (1 if cold_snapshot_threshold == 0
+                             else max(1, min(limit, cold_snapshot_threshold)))
+    cold_probe_scanned = 0
+    cold_probe_done = not cold_probe
     try:
         while len(sendable) < limit:
             batch = ops_since(scan, **kwargs)
@@ -687,19 +763,29 @@ def deliver(
                     break
                 if o["tx"] <= scan:
                     continue  # defensive: never re-collect a scanned tx
-                actor = o.get("origin_actor")
-                if origin_only and actor not in (None, "") \
-                        and actor != node_id \
-                        and not (isinstance(actor, str) and any(
-                            actor.startswith(p) for p in local_origins)):
-                    continue
-                if exclude_origin is not None and actor == exclude_origin:
-                    continue
-                if exclude_origin_prefixes and isinstance(actor, str) and \
-                        any(actor.startswith(p)
-                            for p in exclude_origin_prefixes):
-                    continue
-                sendable.append(o)
+                if not cold_probe_done:
+                    cold_probe_scanned += 1
+                if _op_is_sendable(
+                        o,
+                        node_id=node_id,
+                        origin_only=origin_only,
+                        exclude_origin=exclude_origin,
+                        local_origins=local_origins,
+                        exclude_origin_prefixes=exclude_origin_prefixes):
+                    sendable.append(o)
+                if (not cold_probe_done
+                        and cold_probe_scanned >= cold_probe_budget):
+                    cold_probe_done = True
+                    enough_history = (
+                        cold_snapshot_threshold == 0
+                        or len(sendable) >= cold_snapshot_threshold)
+                    if enough_history and snapshot_builder is not None:
+                        frame = _cold_snapshot_frame(
+                            snapshot_builder, peer=peer)
+                        if frame is not None:
+                            head_ord = int(frame["envelope"]["head_ord"])
+                            send(frame)
+                            return head_ord
             scan = hi
     except Exception as exc:
         gap = _floor_gap(exc, since)
@@ -708,6 +794,8 @@ def deliver(
         cursor, floor = gap
         frame = _call_snapshot_builder(
             snapshot_builder, peer=peer, cursor=cursor, floor=floor)
+        if frame is None:
+            raise SnapshotError("snapshot builder returned None")
         head_ord = int(frame["envelope"]["head_ord"])
         send(frame)
         return head_ord
